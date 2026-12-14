@@ -205,12 +205,15 @@ jobs:
           if ($LASTEXITCODE) { throw "tauri build 失败" }
           $exe = Resolve-Path "target/release/CZLInvoice.exe"
 
-          Invoke-WebRequest "https://go.microsoft.com/fwlink/p/?LinkId=2124703" -OutFile "$env:RUNNER_TEMP/MicrosoftEdgeWebview2Setup.exe"
+          # NSIS 的 File 指令不认正斜杠, 路径一律用 Join-Path 拼
+          $wv2 = Join-Path $env:RUNNER_TEMP "MicrosoftEdgeWebview2Setup.exe"
+          Invoke-WebRequest "https://go.microsoft.com/fwlink/p/?LinkId=2124703" -OutFile $wv2
+          if (-not (Test-Path $wv2)) { throw "WebView2 引导程序下载失败" }
 
           New-Item -ItemType Directory -Force ../dist | Out-Null
           $out = Join-Path (Resolve-Path ../dist) "CZLTradeDocs-Setup.exe"
           makensis /V2 "/DVERSION=$env:BUNDLE_VERSION" "/DEXE_PATH=$exe" `
-            "/DWEBVIEW2_BOOTSTRAPPER=$env:RUNNER_TEMP/MicrosoftEdgeWebview2Setup.exe" `
+            "/DWEBVIEW2_BOOTSTRAPPER=$wv2" `
             "/DOUTFILE=$out" windows/installer.nsi
           if ($LASTEXITCODE) { throw "makensis 失败" }
 
