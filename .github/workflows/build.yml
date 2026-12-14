@@ -106,8 +106,9 @@ jobs:
           - goos: windows
             runner: windows-latest
           # 通用版 (Intel + Apple 芯片) 一个包
+          # macos-latest 是 arm64 runner, 容量紧张时会排队到超时被取消; Intel runner 同样能出通用版
           - goos: darwin
-            runner: macos-latest
+            runner: macos-15-intel
     runs-on: ${{ matrix.runner }}
     defaults:
       run:
