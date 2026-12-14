@@ -1,9 +1,9 @@
-# 编译与发布 CZL 单证 (Windows 安装包 + macOS 通用版)。
+# 编译与发布 CZL 单证 (Windows 安装包 + macOS 通用版), Rust / Tauri 版。
 #
 # 源码在私有仓库 woodchen-ink/czlexpress-tradedocs, 编译放在这个公开仓库里跑:
 # 公开仓库的 Actions 不计分钟数, 而私有仓库的 Windows / macOS runner 按倍数计费。
 #
-# 三段: meta 解析版本 → build 按平台矩阵编译打包 → publish 合成 latest.json 并发 Release。
+# 三段: meta 解析版本 → build 按平台矩阵测试、编译、打包 → publish 合成 latest.json 并发 Release。
 # 两个平台都成功才发布, 清单里不会出现只有一半平台的版本。
 #
 # 触发方式:
@@ -20,6 +20,9 @@
 # 需要的 secret:
 #   SOURCE_TOKEN  对 woodchen-ink/czlexpress-tradedocs 有 Contents 只读权限的 fine-grained PAT
 # 发布用本仓库自带的 GITHUB_TOKEN, 不需要额外的写权限 token。
+#
+# 公开仓库防泄露: 只缓存 cargo 依赖下载 (registry / git), 不缓存 target/;
+# release 构建 strip 符号并用 --remap-path-prefix 去掉本机路径; artifact 只传最终产物。
 
 name: Build
 
@@ -29,7 +32,7 @@ on:
   workflow_dispatch:
     inputs:
       ref:
-        description: "源码的标签或分支, 如 v0.4.0 或 main"
+        description: "源码的标签或分支, 如 v2026.12.9 或 main"
         required: true
         default: "main"
       publish:
@@ -47,7 +50,10 @@ concurrency:
 
 env:
   SOURCE_REPO: woodchen-ink/czlexpress-tradedocs
-  WAILS_VERSION: v2.17.1
+  # 与源码 desktop/src-tauri/Cargo.lock 里的 tauri 版本保持一致
+  TAURI_CLI_VERSION: 2.13.1
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
 
 jobs:
   meta:
@@ -99,17 +105,19 @@ jobs:
         include:
           - goos: windows
             runner: windows-latest
-            platform: windows/amd64
           # 通用版 (Intel + Apple 芯片) 一个包
           - goos: darwin
             runner: macos-latest
-            platform: darwin/universal
     runs-on: ${{ matrix.runner }}
     defaults:
       run:
         shell: pwsh
     env:
       VERSION: ${{ needs.meta.outputs.version }}
+      # 程序内的版本号 (在线更新据此比较), 由 desktop/src-tauri/src/updater 在编译期读取;
+      # 未注入时为 dev, 开发版不检查更新。对应 Go 版的 -ldflags "-X main.version=..."
+      CZL_VERSION: ${{ needs.meta.outputs.version }}
+      CARGO_PROFILE_RELEASE_STRIP: "symbols"
 
     steps:
       - name: 拉取源码
@@ -122,19 +130,31 @@ jobs:
           # 不把 token 留在 .git/config 里, 后续步骤用不到它
           persist-credentials: false
 
-      - uses: actions/setup-go@v7
-        with:
-          go-version-file: src/desktop/go.mod
-          cache-dependency-path: src/desktop/go.sum
-
       - uses: actions/setup-node@v7
         with:
           node-version: "22"
           cache: npm
           cache-dependency-path: src/desktop/frontend/package-lock.json
 
-      - name: 安装 Wails CLI
-        run: go install github.com/wailsapp/wails/v2/cmd/wails@${{ env.WAILS_VERSION }}
+      - name: 安装 Rust
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          if ("${{ matrix.goos }}" -eq "darwin") {
+            rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          }
+          rustc --version
+
+      # 只缓存依赖下载, 不缓存 target/ (含自有源码的编译结果, 公开仓库的 cache 可被间接读取)
+      - name: 缓存 cargo 依赖下载
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-${{ runner.os }}-${{ hashFiles('src/desktop/src-tauri/Cargo.lock', 'src/desktop/rust-core/Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-
 
       - name: 确保 NSIS 可用
         if: matrix.goos == 'windows'
@@ -144,70 +164,98 @@ jobs:
             "C:\Program Files (x86)\NSIS" >> $env:GITHUB_PATH
           }
 
-      - name: 写入版本号到 wails.json
-        working-directory: src/desktop
+      - name: 构建前端
+        working-directory: src/desktop/frontend
         run: |
-          # 只补版本等字段, 保留仓库里已有的 info (如 protocols: 登录回调协议靠它注册,
-          # Windows 写进注册表, macOS 写进 Info.plist)
-          $j = Get-Content wails.json -Raw -Encoding utf8 | ConvertFrom-Json
-          if (-not $j.info) { $j | Add-Member -NotePropertyName info -NotePropertyValue ([pscustomobject]@{}) }
-          $fields = [ordered]@{
-            companyName    = "CZL Express"
-            productName    = "CZL 单证"
-            productVersion = $env:VERSION.Split('-')[0]
-            copyright      = "Copyright © CZL Express"
-            comments       = "CZL TradeDocs"
-          }
-          foreach ($k in $fields.Keys) {
-            $j.info | Add-Member -NotePropertyName $k -NotePropertyValue $fields[$k] -Force
-          }
-          if (-not $j.info.protocols) { throw "wails.json 缺少 info.protocols, 登录回调将无法注册" }
-          $j | ConvertTo-Json -Depth 10 | Set-Content wails.json -Encoding utf8
+          npm ci --no-audit --no-fund
+          npm run build
 
-      # 只测 internal: main 包用 go:embed 嵌入 frontend/dist, 那是构建产物,
-      # 此时还不存在, 而 main 包本身也没有测试
       - name: 测试
         working-directory: src/desktop
-        run: go test ./internal/...
+        run: |
+          cargo test --manifest-path rust-core/Cargo.toml --locked
+          if ($LASTEXITCODE) { throw "rust-core 测试失败" }
+          cargo test --manifest-path src-tauri/Cargo.toml --locked
+          if ($LASTEXITCODE) { throw "src-tauri 测试失败" }
+
+      # 版本写进一份临时配置, 与 tauri.release.conf.json (Bundle ID、产品名、图标、Info.plist 等)
+      # 一起合并进 tauri.conf.json。Tauri 的版本号只认 x.y.z, 预发布后缀去掉 (同 Go 版 wails.json 的 productVersion)。
+      - name: 写入版本号
+        working-directory: src/desktop/src-tauri
+        run: |
+          $core = $env:VERSION.Split('-')[0].Split('+')[0]
+          @{ version = $core } | ConvertTo-Json | Set-Content tauri.version.conf.json -Encoding utf8NoBOM
+          "BUNDLE_VERSION=$core" >> $env:GITHUB_ENV
+          # 去掉产物里的本机路径
+          $flags = "--remap-path-prefix=$env:GITHUB_WORKSPACE=/build --remap-path-prefix=$HOME=/home"
+          "RUSTFLAGS=$flags" >> $env:GITHUB_ENV
 
       # 产物用不带版本号的固定文件名: 官网与论坛直接链 releases/latest/download/<文件名>,
       # 永远指向最新版; 清单里的地址带 /download/v<版本>/, 仍指向确定的版本。
+      #
+      # Windows 不用 Tauri 自带的 NSIS 打包: 安装器沿用 Wails 版的手写脚本 (src-tauri/windows/installer.nsi),
+      # 固定卸载键名、安装根目录、--quit 与等待旧进程这些老用户原地升级要的行为都在里面。
+      # WebView2 缺失时用内嵌的引导程序在线安装, 同 Wails 版。
       - name: 编译 Windows 安装包
         if: matrix.goos == 'windows'
-        working-directory: src/desktop
+        working-directory: src/desktop/src-tauri
         run: |
-          wails build -platform ${{ matrix.platform }} -nsis -trimpath `
-            -ldflags "-s -w -X main.version=$env:VERSION"
-          $src = Get-ChildItem build/bin -Filter "*-installer.exe" | Select-Object -First 1
-          if (-not $src) { throw "没有找到安装包" }
-          New-Item -ItemType Directory -Force dist | Out-Null
-          Move-Item $src.FullName "dist/CZLTradeDocs-Setup.exe" -Force
+          npx --yes "@tauri-apps/cli@$env:TAURI_CLI_VERSION" build --no-bundle `
+            --config tauri.release.conf.json --config tauri.version.conf.json
+          if ($LASTEXITCODE) { throw "tauri build 失败" }
+          $exe = Resolve-Path "target/release/CZLInvoice.exe"
+
+          Invoke-WebRequest "https://go.microsoft.com/fwlink/p/?LinkId=2124703" -OutFile "$env:RUNNER_TEMP/MicrosoftEdgeWebview2Setup.exe"
+
+          New-Item -ItemType Directory -Force ../dist | Out-Null
+          $out = Join-Path (Resolve-Path ../dist) "CZLTradeDocs-Setup.exe"
+          makensis /V2 "/DVERSION=$env:BUNDLE_VERSION" "/DEXE_PATH=$exe" `
+            "/DWEBVIEW2_BOOTSTRAPPER=$env:RUNNER_TEMP/MicrosoftEdgeWebview2Setup.exe" `
+            "/DOUTFILE=$out" windows/installer.nsi
+          if ($LASTEXITCODE) { throw "makensis 失败" }
 
       # macOS 产出两份: .dmg 给人下载 (拖进「应用程序」), .zip 给在线更新 (ditto 解包后原位替换)。
       # 没有 Apple 开发者证书, 只做 ad-hoc 签名: Apple 芯片要求至少有签名才能运行,
       # 首次打开需在「系统设置 → 隐私与安全性」点「仍要打开」; 在线更新下载的包不带隔离标记, 不再询问。
       - name: 编译 macOS 应用
         if: matrix.goos == 'darwin'
-        working-directory: src/desktop
+        working-directory: src/desktop/src-tauri
         run: |
-          wails build -platform ${{ matrix.platform }} -trimpath `
-            -ldflags "-s -w -X main.version=$env:VERSION"
-          $src = Get-ChildItem build/bin -Filter "*.app" -Directory | Select-Object -First 1
+          npx --yes "@tauri-apps/cli@$env:TAURI_CLI_VERSION" build --target universal-apple-darwin --bundles app `
+            --config tauri.release.conf.json --config tauri.version.conf.json
+          if ($LASTEXITCODE) { throw "tauri build 失败" }
+          $src = Get-ChildItem target/universal-apple-darwin/release/bundle/macos -Filter "*.app" -Directory | Select-Object -First 1
           if (-not $src) { throw "没有找到 .app" }
 
-          # Finder 里显示的是包名, 换成中文产品名; 包内可执行文件名不变
-          New-Item -ItemType Directory -Force stage, dist | Out-Null
+          # Finder 里显示的是包名「CZL 单证.app」(Tauri 按 productName 命名, 这里再固定一次);
+          # 包内可执行文件名是 CZLInvoice, Bundle ID net.czl.tradedocs
+          New-Item -ItemType Directory -Force stage, ../dist | Out-Null
           $app = "stage/CZL 单证.app"
           Move-Item $src.FullName $app
+
+          $plist = "$app/Contents/Info.plist"
+          $id = /usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" $plist
+          $exe = /usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" $plist
+          $scheme = /usr/libexec/PlistBuddy -c "Print :CFBundleURLTypes:0:CFBundleURLSchemes:0" $plist
+          $ver = /usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" $plist
+          Write-Host "id=$id exe=$exe scheme=$scheme version=$ver"
+          if ($id -ne "net.czl.tradedocs") { throw "Bundle ID 不对: $id" }
+          if ($exe -ne "CZLInvoice" -or -not (Test-Path "$app/Contents/MacOS/CZLInvoice")) { throw "可执行文件名不对: $exe" }
+          if ($scheme -ne "czlinvoice") { throw "缺少 czlinvoice:// 协议: $scheme" }
+          if ($ver -ne $env:BUNDLE_VERSION) { throw "版本号不对: $ver" }
+          lipo -archs "$app/Contents/MacOS/CZLInvoice"
+
           codesign --force --deep --sign - $app
           if ($LASTEXITCODE) { throw "codesign 失败" }
+          codesign --verify --strict $app
+          if ($LASTEXITCODE) { throw "签名校验失败" }
 
-          ditto -c -k --keepParent $app "dist/CZLTradeDocs-macos.zip"
+          ditto -c -k --keepParent $app "../dist/CZLTradeDocs-macos.zip"
           if ($LASTEXITCODE) { throw "zip 打包失败" }
 
           # -fs HFS+: 默认 APFS 时 hdiutil 估算镜像大小有误, 报「设备上无剩余空间」
           ln -s /Applications stage/Applications
-          hdiutil create -volname "CZL 单证" -srcfolder stage -fs HFS+ -ov -format UDZO "dist/CZLTradeDocs-macos.dmg"
+          hdiutil create -volname "CZL 单证" -srcfolder stage -fs HFS+ -ov -format UDZO "../dist/CZLTradeDocs-macos.dmg"
           if ($LASTEXITCODE) { throw "dmg 打包失败" }
 
       - name: 上传本平台产物
@@ -272,7 +320,7 @@ jobs:
             installer  = $win
             installers = [ordered]@{ windows = $win; darwin = $mac }
           }
-          $manifest | ConvertTo-Json -Depth 5 | Set-Content latest.json -Encoding utf8
+          $manifest | ConvertTo-Json -Depth 5 | Set-Content latest.json -Encoding utf8NoBOM
           "notes=$notesFile" >> $env:GITHUB_OUTPUT
           Get-ChildItem | ForEach-Object { Write-Host "$($_.Name)  $($_.Length) bytes" }
 
